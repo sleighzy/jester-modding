@@ -527,7 +527,7 @@ function end_sweep(why)
     -- sleighzy (6 Dec 2026): Reset the ten and five seconds notifications when ending a sweep
     S.ten_seconds_notified = false
     S.five_seconds_notified = false
-    
+
     local sw = S.sweep
     S.sweep = nil
     local kept = sw.kept or {}
@@ -833,6 +833,7 @@ end
 function Search.BuildItem()
     local items = {
         leaf('Search Area', 'agp_pave_search'),
+        leaf('Cage Pod', 'agp_pave_reset'),
         Search.BuildLaserItem(),
         Wheel.Item:new({
             name = 'Mode',
@@ -1193,6 +1194,23 @@ ListenTo('agp_pave_search', 'AGPlusPaveSearch', function(task)
     end)
     if not ok then
         AGLog.Info('pave: search failed: %s', tostring(err))
+        task:CantDo()
+    end
+end)
+
+ListenTo('agp_pave_reset', 'AGPlusPaveReset', function(task)
+    local ok, err = pcall(function()
+        if not Pave.PodInTrackIdle() then
+            AGLog.Info('pave: reset refused: pod is not in track')
+            if Config.PAVE_DISPLAY_MESSAGE then Dbg.Notice('Cage Refused - Pod Not In Track', 4) end
+            task:CantDo()
+            return
+        end
+        if Config.PAVE_DISPLAY_MESSAGE then Dbg.Notice('Caging Pave Spike...', 4) end
+        Pave.Reset(task)
+    end)
+    if not ok then
+        AGLog.Info('pave: reset failed: %s', tostring(err))
         task:CantDo()
     end
 end)

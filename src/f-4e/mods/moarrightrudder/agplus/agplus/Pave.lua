@@ -58,6 +58,21 @@ local function nose_free(az, el)
     return math.max(fa, fl)
 end
 
+-- sleighzy
+-- Jester's voice lines for the Pave Spike and LGB. Only phrase groups that exist as sound files are listed (a missing phrase stalls the task queue).
+local VOICES = {
+    areatrack       = { 'Lantirn/switchingareatrack',      'Switching to area track / Going to area track' },
+    pointtrack      = { 'Lantirn/switchingpointtrack',     'Switching to point track / Going to point track' },
+    nolineofsight   = { 'Lantirn/nolineofsight',           'No line of sight / Uh negative line on sight, man. We need to get more on target' },
+}
+Pave.VOICES = VOICES
+
+local function say_voice(key)
+    local phrase = VOICES[key]
+    if not phrase then return end
+    pcall(function() GetJester():AddTask(Task:new():Say(phrase[1])) end)
+end
+
 -- Azimuth (deg, true, clockwise) and elevation (deg, up positive) of the line from a to b. Positions are DCS world
 -- coordinates: x north, y up, z east.
 function Pave.Direction(a, b)
@@ -221,7 +236,7 @@ function Pave.SetMasked(m)
         if Config.PAVE_DISPLAY_MESSAGE then Dbg.Notice(m and 'Target Masked By Terrain' or 'Target Visible Again', 4) end
         -- sleighzy (30 Nov 2026): Callout pave spike is now masked
         if m ~= true then
-            GetJester():AddTask(Task:new():Say('Lantirn/nolineofsight'))
+            say_voice('nolineofsight')
         end
         AGLog.Info('pave: held target is %s', m and 'masked by terrain, the pod keeps aiming along the line to it, no zoom in or laser changes' or 'visible again')
     end
@@ -640,7 +655,7 @@ function Pave.StartSlew(task, get, what, L, opts)
             Dispatch('agp_tgt_alt', val)
             -- sleighzy (30 Nov 2026): Say phrase for pod slewing unless quiet
             if not (opts and opts.quiet) then
-                GetJester():AddTask(Task:new():Say('Lantirn/switchingareatrack'))
+                say_voice('areatrack')
             end
         end)
     end
@@ -959,7 +974,7 @@ local function pod_pick_commit(Search, key)
     Dbg.Notice(string.format('Strike List %d - %s', key, tostring(e.alias)), 4)
     T.GoToSlot(key, 'list')
     -- sleighzy (30 Nov 2026): Callout switching point track
-    GetJester():AddTask(Task:new():Say('Lantirn/switchingpointtrack'))
+    say_voice('pointtrack')
 end
 
 local function pod_pick_tick()

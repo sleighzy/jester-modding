@@ -160,6 +160,7 @@ Config.PAVE_LEAD = true                 -- a lead point on moving vehicles after
 Config.STRIKE_AUTO_FILL = true          -- units that join the target list go into empty Strike List slots
 Config.STRIKE_AUTO_ADVANCE = true       -- after a release on the held Strike List target the pod moves to the next slot
 Config.CONTEXT_LIST_SOURCE = 'strike'   -- what the pod's Context List steps through: 'strike' (the Strike List slots) or 'full' (the whole target list); changeable in Strike List > Manage
-Config.PAVE_REMOVE_DEAD = true         -- a destroyed target leaves the target list and the Strike List (Auto Fill refills the slot)
+Config.PAVE_REMOVE_DEAD = true          -- a destroyed target leaves the target list and the Strike List (Auto Fill refills the slot)
 Config.PAVE_DEAD_REDRAW = true          -- after a destroyed target is removed, send the wheel back to the Strike List page so the lists redraw (false = they update when the wheel is next opened)
+Config.PAVE_DISPLAY_MESSAGE = false      -- optional display of some messages related to Pave Spike and Strike List actions
 return Config

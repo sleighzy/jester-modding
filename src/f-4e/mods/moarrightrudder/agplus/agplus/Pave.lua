@@ -218,7 +218,11 @@ local lt_wait = nil
 local last_look = nil   -- the point of the look there that just finished: if the pod loses track soon after (it flies up into the tail blind zone as the aircraft leaves the point), it is treated as a lost hold
 function Pave.SetMasked(m)
     if m ~= masked_now then
-        Dbg.Notice(m and 'Target Masked By Terrain' or 'Target Visible Again', 4)
+        if Config.PAVE_DISPLAY_MESSAGE then Dbg.Notice(m and 'Target Masked By Terrain' or 'Target Visible Again', 4) end
+        -- sleighzy (30 Nov 2026): Callout pave spike is now masked
+        if m ~= true then
+            GetJester():AddTask(Task:new():Say('Lantirn/nolineofsight'))
+        end
         AGLog.Info('pave: held target is %s', m and 'masked by terrain, the pod keeps aiming along the line to it, no zoom in or laser changes' or 'visible again')
     end
     masked_now, masked_t = m, Util.Now()
@@ -634,9 +638,12 @@ function Pave.StartSlew(task, get, what, L, opts)
             local val = math.floor(plane_m / 0.3048 / 10 + 0.5) * 10
             AGLog.Info('pave: look there: Target Alt dial to %d ft before the slew (target %.0f ft, aircraft %.0f ft): the pod takes its range from it', val, hit.y / 0.3048, L.self.y / 0.3048)
             Dispatch('agp_tgt_alt', val)
+            -- sleighzy (30 Nov 2026): Say phrase for pod slewing unless quiet
+            if not (opts and opts.quiet) then
+                GetJester():AddTask(Task:new():Say('Lantirn/switchingareatrack'))
+            end
         end)
     end
-    if not (opts and opts.quiet) then task:Roger() end
     if inst.job.phase == 'engage' then
         AGLog.Info('pave: %s: pod state before the track trigger: %s', what, pod_state())
         trigger_half_action()
@@ -747,7 +754,7 @@ function Pave.ProgramDrag(task)
             local okl, el = pcall(Search.LeadStart, plan)
             if not okl then AGLog.Info('pave: lead start failed: %s', tostring(el)) else lead_set = el == true end
         end
-        Dbg.Notice(string.format('%sDrag Coefficient %.2f Set - %s (%.0f ft, %.0f kt, %.0f deg dive)', lead_set and 'Lead Point and ' or '', coeff, w.label, alt, tas, dive), 5)
+        if Config.PAVE_DISPLAY_MESSAGE then Dbg.Notice(string.format('%sDrag Coefficient %.2f Set - %s (%.0f ft, %.0f kt, %.0f deg dive)', lead_set and 'Lead Point and ' or '', coeff, w.label, alt, tas, dive), 5) end
         task:Roger()
     end)
     if not ok then
@@ -951,6 +958,8 @@ local function pod_pick_commit(Search, key)
     end
     Dbg.Notice(string.format('Strike List %d - %s', key, tostring(e.alias)), 4)
     T.GoToSlot(key, 'list')
+    -- sleighzy (30 Nov 2026): Callout switching point track
+    GetJester():AddTask(Task:new():Say('Lantirn/switchingpointtrack'))
 end
 
 local function pod_pick_tick()

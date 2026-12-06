@@ -10,6 +10,7 @@
 -- rewriting Logs\pavespike_units_req.txt.
 local Class = require('base.Class')
 local Behavior = require('base.Behavior')
+local Task = require('base.Task')
 local Config = require('agplus.Config')
 local Dbg = require('agplus.PaveDebug')
 local AGLog = require('agplus.Log')
@@ -94,6 +95,35 @@ local function has(name, words)
         if n:find(w, 1, true) then return true end
     end
     return false
+end
+
+-- sleighzy
+-- Jester's voice lines for the Pave Spike and LGB. Only phrase groups that exist as sound files are listed (a missing phrase stalls the task queue).
+local VOICES = {
+    gotit           = { 'misc/copy',                       'You got it / Got it / Copy / Roger' },
+    captured        = { 'Lantirn/captured',                'Captured / Okay, captured' },
+    capturedarmor   = { 'Lantirn/capturedarmor',           'Captured armor / Yep, uh captured armor' },
+    capturedvehicle = { 'Lantirn/capturedgroundvehicle',   'Captured ground vehicle / Got that uh ground vehicle captured' },
+    roger           = { 'misc/roger',                      'Roger / Roger that / You got it' },
+    wilco           = { 'misc/wilco',                      'Wilco / Got it' },
+    negative        = { 'misc/negative',                   'Negative' },
+    target          = { 'spotting/target',                 'Target' },
+    impact          = { 'Lantirn/impact',                  'Impact / And thats an impact' },
+    areatrack       = { 'Lantirn/switchingareatrack',      'Switching to area track / Going to area track' },
+    pointtrack      = { 'Lantirn/switchingpointtrack',     'Switching to point track / Going to point track' },
+    pickle          = { 'Lantirn/pickle',                  'Pickle / Stores release / Thats it, pickle' },
+    nolineofsight   = { 'Lantirn/nolineofsight',           'No line of sight / Uh negative line on sight, man. We need to get more on target' },
+    laseron         = { 'Lantirn/laseron',                 'Laser on / Laser is on / Firing my laser / Sparkle' },
+    weremasking     = { 'Lantirn/weremasking',             'We are masking / Uh were masking I dont see anything now / Check the orbit, buddy, were masking' },
+    aaa             = { 'SAM/aaa',                         'AAA' }
+
+}
+Search.Voices = VOICES
+
+local function say_voice(key)
+    local phrase = VOICES[key]
+    if not phrase then return end
+    pcall(function() GetJester():AddTask(Task:new():Say(phrase[1])) end)
 end
 
 -- Category key from the Export type levels and the unit name. Anti Air covers everything of an air defense site, radars
@@ -508,11 +538,14 @@ function end_sweep(why)
     S.state = 'idle'
     S.status = counts_text()
     local new_n = #kept - (sw.nknown or 0)
-    Dbg.Notice(string.format('Search Done - %d New Target%s (%d Known)', new_n, new_n == 1 and '' or 's', #kept))
+    if Config.PAVE_DISPLAY_MESSAGE then Dbg.Notice(string.format('Search Done - %d New Target%s (%d Known)', new_n, new_n == 1 and '' or 's', #kept)) end
     AGLog.Info('pave: sweep done (%s) after %.1f s: found %d targets (%d were in the search area at the start), spiral radius %.0f ft; %s',
         why, Util.Now() - sw.t0, #kept, #S.found, sw.r * 3.28084, S.status)
     refresh_menu()
-    if new_n <= 0 and #kept == 0 then say_cant_do() else say_roger() end
+    if new_n <= 0 and #kept == 0 then
+        -- sleighzy (30 Nov 2026): Callout when no targets found
+        say_voice('negative')
+    end
 end
 
 local function sweep_tick(now)
@@ -653,6 +686,10 @@ local function sweep_tick(now)
                 if ang <= half and ul <= reach then
                     sw.in_view[id] = sw.in_view[id] or now
                     if now - sw.in_view[id] >= DWELL_S then
+                        -- sleighzy (30 Nov 2026): Callout the first target
+                        if sw.nseen == 0 then
+                            say_voice('target')
+                        end
                         sw.seen[id] = now
                         sw.nseen = sw.nseen + 1
                         -- Spotted: it joins the list now, not at the end of the search.
@@ -670,7 +707,7 @@ local function sweep_tick(now)
             end
         end
     end
-    Dbg.NoticeStatus(string.format('Searching - Found %d - %d s left', sw.nseen, math.max(0, math.ceil(SEARCH_S - (now - sw.t0)))))
+    if Config.PAVE_DISPLAY_MESSAGE then Dbg.NoticeStatus(string.format('Searching - Found %d - %d s left', sw.nseen, math.max(0, math.ceil(SEARCH_S - (now - sw.t0))))) end
     if now - sw.t0 >= SEARCH_S then end_sweep('search time') end
 end
 
@@ -939,7 +976,7 @@ local function go_to_entry(task, e, what)
     end
     local ok2 = Pave.StartSlew(task, get, what, nil, { continuous = true, timeout = 3600, hold = true, zoom_slew = true, aft_ground = true })
     if ok2 then
-        S.hold = { id = id, name = e.alias or Search.Pretty(e.name), get = get, last_log = Util.Now(), lase_tries = 0, last_try = -100, lased = false, spot = e.spot }
+        S.hold = { id = id, name = e.alias or Search.Pretty(e.name), cat = e.cat, get = get, last_log = Util.Now(), lase_tries = 0, last_try = -100, lased = false, spot = e.spot }
         S.last_hold = { id = id, name = S.hold.name, entry = e, lost = false }
     end
     return ok2
@@ -1318,7 +1355,9 @@ local function check_dead(R)
         current and ' (the current target)' or '')
     -- Only the current target (the one held or last held) is announced; any other unit leaving the list, whoever destroyed it, goes quietly.
     if current then
-        Dbg.Notice('Target Destroyed - ' .. tostring(current.alias or Search.Pretty(current.name or '?')), 4)
+        if Config.PAVE_DISPLAY_MESSAGE then Dbg.Notice('Target Destroyed - ' .. tostring(current.alias or Search.Pretty(current.name or '?')), 4) end
+        -- sleighzy (30 Nov 2026): Callout target destroyed
+        say_voice('impact')
     end
     local advance_to
     if advance_at and T and T.NextSlotFrom then
@@ -1779,10 +1818,8 @@ local function hold_ground_spot(P)
         AGLog.Info('pave: HOLD ground spot at %.1f NM, terrain height %.0f ft', rng / 1852, spot.y / 0.3048)
         Dbg.Notice('Holding Ground Spot', 4)
         S.hold.said = true
-        pcall(function()
-            local Task = require('base.Task')
-            GetJester():AddTask(Task:new():Say('Lantirn/captured'))
-        end)
+        -- sleighzy (30 Nov 2026): Add a task to say the appropriate callout for holding a ground spot
+        say_voice('pointtrack')
         pcall(refresh_menu)
     end)
 end
@@ -2011,6 +2048,8 @@ local function release_watch(h, now)
                 if n < h.stores0 and not h.released then
                     h.released = true
                     AGLog.Info('pave: hold %s: ordnance released during the attack run (%d weapons before, %d now)', tostring(h.name), h.stores0, n)
+                    -- sleighzy (30 Nov 2026): Callout pickle when ordnance is released
+                    say_voice('pickle')
                 end
             end
         end)
@@ -2045,7 +2084,9 @@ local function hold_tick(now)
             will_reacq = Config.PAVE_AUTO_REACQUIRE ~= false
         end
         if will_reacq then
-            Dbg.Notice('Pod Lost Track - Will Reacquire ' .. tostring(S.hold.name), 5)
+            if Config.PAVE_DISPLAY_MESSAGE then Dbg.Notice('Pod Lost Track - Will Reacquire ' .. tostring(S.hold.name), 5) end
+            -- sleighzy (30 Nov 2026): Callout for reacquiring the lost pod
+            say_voice('nolineofsight')
         else
             Dbg.Notice('Hold Ended - Pod Left Track', 4)
         end
@@ -2061,8 +2102,23 @@ local function hold_tick(now)
         if Config.PAVE_CAPTURED_CALL ~= false then
             AGLog.Info('pave: hold on %s is on target, captured', tostring(S.hold.name))
             pcall(function()
-                local Task = require('base.Task')
-                GetJester():AddTask(Task:new():Say('Lantirn/captured'))
+                -- sleighzy (30 Nov 2026): Callout for captured holds on specific unit types
+                local unittype = S.hold.cat
+                local phrase = ''
+                if unittype == 'armor' then
+                    phrase = 'capturedarmor'
+                elseif unittype == 'soft' then
+                    phrase = 'capturedvehicle'
+                elseif unittype == 'cv' then
+                    phrase = 'capturedvehicle'
+                else
+                    phrase = 'captured'
+                end
+                say_voice(phrase)
+
+                if (unittype == 'aa') then
+                    say_voice('aaa')
+                end
             end)
         end
     end
@@ -2170,7 +2226,9 @@ local function hold_tick(now)
                         h.mask_laser_off = true
                         h.last_try = now + 3   -- the laser cue below waits at least 6 s after this press
                         laser_toggle()
-                        Dbg.Notice('Laser Off - Target Masked By Terrain', 4)
+                        if Config.PAVE_DISPLAY_MESSAGE then Dbg.Notice('Laser Off - Target Masked By Terrain', 4) end
+                        -- sleighzy (30 Nov 2026): Callout terrain masking the target
+                        say_voice('weremasking')
                         AGLog.Info('pave: hold: laser off, the target is masked by terrain (%.0f ft slant range, try %d, Fire Laser read %s)', rng0 / 0.3048, h.mask_tries, laser_raw())
                     end
                 else
@@ -2226,7 +2284,9 @@ local function hold_tick(now)
                 S.hold.last_try = now
                 S.hold.lase_tries = S.hold.lase_tries + 1
                 laser_toggle()
-                Dbg.Notice('Laser On', 4)
+                if Config.PAVE_DISPLAY_MESSAGE then Dbg.Notice('Laser On', 4) end
+                -- sleighzy (30 Nov 2026): Callout laser on
+                say_voice('laseron')
                 AGLog.Info('pave: hold: laser toggle at %.0f ft slant range, closing %.0f kt, started %.0f ft early so it is on at %.0f ft (try %d, Fire Laser read %s)', rng0 / 0.3048, (h.closure or 0) * 1.94384, (lase_at - LASE_RANGE_M) / 0.3048, LASE_RANGE_M / 0.3048, S.hold.lase_tries, laser_raw())
             end
         end

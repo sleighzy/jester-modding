@@ -79,6 +79,8 @@ local S = {
     last_req = -100,
     last_read = -100,
     status = 'No search yet',
+    ten_seconds_notified = false,
+    five_seconds_notified = false
 }
 Search.S = S
 
@@ -115,8 +117,9 @@ local VOICES = {
     nolineofsight   = { 'Lantirn/nolineofsight',           'No line of sight / Uh negative line on sight, man. We need to get more on target' },
     laseron         = { 'Lantirn/laseron',                 'Laser on / Laser is on / Firing my laser / Sparkle' },
     weremasking     = { 'Lantirn/weremasking',             'We are masking / Uh were masking I dont see anything now / Check the orbit, buddy, were masking' },
-    aaa             = { 'SAM/aaa',                         'AAA' }
-
+    aaa             = { 'SAM/aaa',                         'AAA' },
+    tenseconds      = { 'Lantirn/tenseconds4',             'Okay, ten seconds' },
+    fiveseconds     = { 'Lantirn/fiveseconds1',            'Five seconds' }
 }
 Search.Voices = VOICES
 
@@ -521,6 +524,10 @@ local function begin_sweep(found, aim, L)
 end
 
 function end_sweep(why)
+    -- sleighzy (6 Dec 2026): Reset the ten and five seconds notifications when ending a sweep
+    S.ten_seconds_notified = false
+    S.five_seconds_notified = false
+    
     local sw = S.sweep
     S.sweep = nil
     local kept = sw.kept or {}
@@ -706,6 +713,18 @@ local function sweep_tick(now)
                 end
             end
         end
+    end
+
+     -- sleighzy (6 Dec 2026): Notify the pilot when 10 and 5 seconds remain in the search.
+    local time_remaining = math.max(0, math.ceil(SEARCH_S - (now - sw.t0)))
+    if Config.PAVE_DISPLAY_MESSAGE then Dbg.NoticeStatus(string.format('Searching - Found %d - %d s left', sw.nseen, time_remaining)) end
+    if time_remaining == 10 and not S.ten_seconds_notified then
+        S.ten_seconds_notified = true
+        say_voice('tenseconds')
+    end
+    if time_remaining == 5 and not S.five_seconds_notified then
+        S.five_seconds_notified = true
+        say_voice('fiveseconds')
     end
     if Config.PAVE_DISPLAY_MESSAGE then Dbg.NoticeStatus(string.format('Searching - Found %d - %d s left', sw.nseen, math.max(0, math.ceil(SEARCH_S - (now - sw.t0))))) end
     if now - sw.t0 >= SEARCH_S then end_sweep('search time') end

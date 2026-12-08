@@ -53,6 +53,8 @@ local SEE = Config.PAVE_SEE_RANGE_M or { aa = 30000, armor = 30000, cv = 30000, 
 
 local CATS = {
     { key = 'aa',     label = 'Anti Air' },
+    { key = 'aaa',    label = 'AAA' },
+    { key = 'sam',    label = 'SAM' },
     { key = 'armor',  label = 'Armor' },
     { key = 'cv',     label = 'Vehicles' },   -- combat and soft vehicles together (a 'soft' unit falls into this group)
     { key = 'inf',    label = 'Infantry' },
@@ -90,6 +92,10 @@ Search.S = S
 
 local INFANTRY = { 'infantry', 'soldier', 'paratrooper', 'insurgent', 'rifleman', 'manpad_crew' }
 local STRUCTURE = { 'bunker', 'fortification', 'hangar', 'tower', 'building', 'barracks', 'depot', 'warehouse', 'shelter', 'pillbox', 'command_post', 'comms' }
+-- sleighzy (9 Dec 2026): Level 3 IDs for SAM and AAA units used in classification to distinguish between SAM and AAA when Level 2 == 16.
+-- These come from the DCS Scripts/Database/wsTypes.lua file.
+local SAM_IDS = { '27', '28', '101', '102', '103', '104' }
+local AAA_IDS = { '26', '105' }
 
 local function has(name, words)
     local n = name:lower()
@@ -99,13 +105,13 @@ local function has(name, words)
     return false
 end
 
--- sleighzy
 -- Jester's voice lines for the Pave Spike and LGB. Only phrase groups that exist as sound files are listed (a missing phrase stalls the task queue).
 local VOICES = {
     gotit           = { 'misc/copy',                       'You got it / Got it / Copy / Roger' },
     captured        = { 'Lantirn/captured',                'Captured / Okay, captured' },
-    capturedarmor   = { 'Lantirn/capturedarmor',           'Captured armor / Yep, uh captured armor' },
-    capturedvehicle = { 'Lantirn/capturedgroundvehicle',   'Captured ground vehicle / Got that uh ground vehicle captured' },
+    capturedarmor   = { 'Lantirn/capturedarmor',           'Captured armor / Yep, uh captured armor / Okay, I got the armor captured' },
+    capturedsam     = { 'Lantirn/capturedsam',             'Captured SAM / Okay, I got that captured SAM' },
+    capturedvehicle = { 'Lantirn/capturedgroundvehicle',   'Captured ground vehicle / That ground vehicles captured / Got that uh ground vehicle captured' },
     roger           = { 'misc/roger',                      'Roger / Roger that / You got it' },
     wilco           = { 'misc/wilco',                      'Wilco / Got it' },
     negative        = { 'misc/negative',                   'Negative' },
@@ -131,10 +137,18 @@ end
 
 -- Category key from the Export type levels and the unit name. Anti Air covers everything of an air defense site, radars
 -- and command vehicles included.
+-- sleighzy: (9 Dec 2026): Anti Air is classified as either SAM or AAA based on the l3 ID.
 function Search.Classify(name, l1, l2, l3, l4)
     l2, l3 = tonumber(l2), tonumber(l3)
     if has(name, STRUCTURE) and l2 ~= 16 then return 'struct' end
-    if l2 == 16 then return 'aa' end
+    if l2 == 16 then
+        if has(tostring(l3), SAM_IDS) then
+            return 'sam'
+        elseif has(tostring(l3), AAA_IDS) then
+            return 'aaa'
+        end
+        return 'soft'
+    end
     if has(name, INFANTRY) then return 'inf' end
     if l3 == 25 then return 'soft' end
     if l3 == 26 then return 'armor' end
@@ -549,10 +563,8 @@ function end_sweep(why)
     AGLog.Info('pave: sweep done (%s) after %.1f s: found %d targets (%d were in the search area at the start), spiral radius %.0f ft; %s',
         why, Util.Now() - sw.t0, #kept, #S.found, sw.r * 3.28084, S.status)
     refresh_menu()
-    if new_n <= 0 and #kept == 0 then
-        -- sleighzy (30 Nov 2026): Callout when no targets found
-        say_voice('negative')
-    end
+    -- sleighzy (30 Nov 2026): Callouts when no targets found, or existing targets are present
+    if new_n <= 0 and #kept == 0 then say_voice('negative') else say_voice('target') end
 end
 
 local function sweep_tick(now)
@@ -726,7 +738,6 @@ local function sweep_tick(now)
         S.five_seconds_notified = true
         say_voice('fiveseconds')
     end
-    if Config.PAVE_DISPLAY_MESSAGE then Dbg.NoticeStatus(string.format('Searching - Found %d - %d s left', sw.nseen, math.max(0, math.ceil(SEARCH_S - (now - sw.t0))))) end
     if now - sw.t0 >= SEARCH_S then end_sweep('search time') end
 end
 
@@ -1855,7 +1866,7 @@ local function hold_ground_spot(P)
         AGLog.Info('pave: HOLD ground spot at %.1f NM, terrain height %.0f ft', rng / 1852, spot.y / 0.3048)
         Dbg.Notice('Holding Ground Spot', 4)
         S.hold.said = true
-        -- sleighzy (30 Nov 2026): Add a task to say the appropriate callout for holding a ground spot
+        -- sleighzy (30 Nov 2026): Callout for holding a ground spot
         say_voice('pointtrack')
         pcall(refresh_menu)
     end)
@@ -1916,10 +1927,7 @@ local function hold_designate(R)
         if fi then S.step_ref, S.step_idx = S.list, fi end
     end
     if S.hold then S.hold.said = true end
-    pcall(function()
-        local Task = require('base.Task')
-        GetJester():AddTask(Task:new():Say('Lantirn/captured'))
-    end)
+    say_voice('captured')
 end
 
 local PSP = '/EO TGT Designator System/Pave Spike'
@@ -2122,7 +2130,7 @@ local function hold_tick(now)
         end
         if will_reacq then
             if Config.PAVE_DISPLAY_MESSAGE then Dbg.Notice('Pod Lost Track - Will Reacquire ' .. tostring(S.hold.name), 5) end
-            -- sleighzy (30 Nov 2026): Callout for reacquiring the lost pod
+            -- sleighzy (30 Nov 2026): Callout for lost los and reacquiring the pod
             say_voice('nolineofsight')
         else
             Dbg.Notice('Hold Ended - Pod Left Track', 4)
@@ -2138,25 +2146,21 @@ local function hold_tick(now)
         S.hold.said = true
         if Config.PAVE_CAPTURED_CALL ~= false then
             AGLog.Info('pave: hold on %s is on target, captured', tostring(S.hold.name))
-            pcall(function()
-                -- sleighzy (30 Nov 2026): Callout for captured holds on specific unit types
-                local unittype = S.hold.cat
-                local phrase = ''
-                if unittype == 'armor' then
-                    phrase = 'capturedarmor'
-                elseif unittype == 'soft' then
-                    phrase = 'capturedvehicle'
-                elseif unittype == 'cv' then
-                    phrase = 'capturedvehicle'
-                else
-                    phrase = 'captured'
-                end
-                say_voice(phrase)
-
-                if (unittype == 'aa') then
-                    say_voice('aaa')
-                end
-            end)
+            -- sleighzy (30 Nov 2026): Callout for captured holds on specific unit types
+            local unittype = S.hold.cat
+            if unittype == 'armor' then
+                say_voice('capturedarmor')
+            elseif unittype == 'sam' then
+                say_voice('capturedsam')
+            elseif unittype == 'aaa' then
+                say_voice('captured')
+                -- Say 'AAA' as there is no specific captured phrase for it
+                say_voice('aaa')
+            elseif unittype == 'soft' or unittype == 'cv' then
+                say_voice('capturedvehicle')
+            else
+                say_voice('captured')
+            end
         end
     end
     pcall(lead_tick, now)

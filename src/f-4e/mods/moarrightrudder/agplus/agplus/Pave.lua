@@ -58,7 +58,6 @@ local function nose_free(az, el)
     return math.max(fa, fl)
 end
 
--- sleighzy
 -- Jester's voice lines for the Pave Spike and LGB. Only phrase groups that exist as sound files are listed (a missing phrase stalls the task queue).
 local VOICES = {
     areatrack       = { 'Lantirn/switchingareatrack',      'Switching to area track / Going to area track' },

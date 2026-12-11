@@ -123,6 +123,7 @@ local VOICES = {
     nolineofsight   = { 'Lantirn/nolineofsight',           'No line of sight / Uh negative line on sight, man. We need to get more on target' },
     laseron         = { 'Lantirn/laseron',                 'Laser on / Laser is on / Firing my laser / Sparkle' },
     weremasking     = { 'Lantirn/weremasking',             'We are masking / Uh were masking I dont see anything now / Check the orbit, buddy, were masking' },
+    snowplowselect  = { 'Lantirn/snowplowselect',          'Okay, going snow plow / Switching to snowplow / Snowplow engaged' },
     aaa             = { 'SAM/aaa',                         'AAA' },
     tenseconds      = { 'Lantirn/tenseconds4',             'Okay, ten seconds' },
     fiveseconds     = { 'Lantirn/fiveseconds1',            'Five seconds' }
@@ -1218,6 +1219,7 @@ ListenTo('agp_pave_reset', 'AGPlusPaveReset', function(task)
             return
         end
         if Config.PAVE_DISPLAY_MESSAGE then Dbg.Notice('Caging Pave Spike...', 4) end
+        say_voice('snowplowselect')
         Pave.Reset(task)
     end)
     if not ok then

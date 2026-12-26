@@ -65,8 +65,10 @@ local S = {
     reset_stage = nil,            -- Reset button hold counter
     last_lat = 0, last_lon = 0, last_fallback = 0,
     nearest = {}, own = {},       -- marker menu entries { label, value }
+    waypoints = { fp_1 = {}, fp_2 = {} }, -- flight plan and waypoint keys map to { lat, lon, alt, name }
     last_var_roger = -999,
-    diag = 'no markers scanned yet',
+    markers_diag = 'no markers scanned yet',
+    waypoints_diag = '0 WAYPOINTS',
 }
 
 local function round_1dec(val)
@@ -572,6 +574,32 @@ local function safe_get_name(m, fallback)
     return raw
 end
 
+-- Truncate text based on bytes for UTF-8 support to avoid splitting characters.
+local function truncate_text(text, limit)
+    if #text <= limit then return text end
+    while limit > 0 do
+        local next_byte = string.byte(text, limit + 1)
+        if next_byte < 128 or next_byte >= 192 then break end
+        limit = limit - 1
+    end
+    return string.sub(text, 1, limit)
+end
+
+-- Build the waypoints for specific flight plan entries. The value returned for each entry
+-- is "flightplan_key;waypoint_key", e.g. "fp_1;wp_1" for the first waypoint of the primary flight plan.
+local function build_waypoint_entries(waypoints, flightplan_key)
+    local entries = {}
+    for waypoint_key, w in pairs(waypoints) do
+        entries[#entries + 1] = {
+            label = truncate_text(w.name, 28),
+            value = flightplan_key .. ';' .. waypoint_key,
+            number = w.number,
+        }
+    end
+    table.sort(entries, function(a, b) return a.number < b.number end)
+    return entries
+end
+
 -- Marker menu entries (nearest first), as plain data: { label, value }. value is what the wheel
 -- sends back when the entry is chosen: "lat;lon;alt;name".
 local function build_marker_entries(m_list, acft_lat, acft_lon, fallback_ground)
@@ -699,6 +727,11 @@ local MARK_TAILS = {
     { "WRCS Integration", "Map Marks", "Nearest Markers" },
     { "WRCS Integration", "Map Marks", "Own Markers" },
 }
+local WAYPOINT_TAILS = {
+    { "WRCS Integration", "Waypoints" },
+    { "WRCS Integration", "Waypoints", "Primary Flight Plan" },
+    { "WRCS Integration", "Waypoints", "Secondary Flight Plan" },
+}
 local VARIATION_TAILS = {
     { "WRCS Integration", "Mag Variation" },
     { "WRCS Integration", "Mag Variation", "Fine Adjust" },
@@ -712,8 +745,7 @@ broadcast_menu_status = function(active_rg_ft, active_mult)
     local active_weapon = S.weapon or "Mk82 LD"
     local tgt_lbl = "NONE"
     if S.marker then
-        local s_name = S.marker.name or "TGT"
-        if string.len(s_name) > 8 then s_name = string.sub(s_name, 1, 8) end
+        local s_name = truncate_text(S.marker.name or "TGT", 8)
 
         local acft_lat, acft_lon = S.last_lat, S.last_lon
         if acft_lat == 0 and acft_lon == 0 then
@@ -767,8 +799,10 @@ broadcast_menu_status = function(active_rg_ft, active_mult)
     end
 
     Menu.SetInfoAll(STATUS_TAILS, status_str)
-    local marks_text = S.diag .. '\n' .. status_str
+    local marks_text = S.markers_diag .. '\n' .. status_str
     Menu.SetInfoAll(MARK_TAILS, marks_text)
+    local waypoints_text = S.waypoints_diag .. '\n' .. status_str
+    Menu.SetInfoAll(WAYPOINT_TAILS, waypoints_text)
     Menu.SetInfoAll(VARIATION_TAILS, var_menu_hdr)
 end
 
@@ -803,6 +837,17 @@ local function marker_items(entries)
     return items
 end
 
+local function waypoint_items(entries)
+    local items = {}
+    for _, e in ipairs(entries) do
+        items[#items + 1] = leaf(e.label, "agp_wrcs_waypoint", e.value)
+    end
+    if #items == 0 then
+        items[1] = leaf("No Waypoints", "agp_wrcs_no_waypoints", nil, Wheel.Reaction.NOTHING)
+    end
+    return items
+end
+
 local function step_items(steps)
     local items = {}
     for _, v in ipairs(steps) do
@@ -816,6 +861,10 @@ function Wrcs.BuildItem()
         leaf("Refresh Markers", "agp_wrcs_refresh"),
         sub("Nearest Markers", marker_items(S.nearest)),
         sub("Own Markers", marker_items(S.own)),
+    })
+    local waypoints = sub("Waypoints", {
+        sub("Primary Flight Plan", waypoint_items(build_waypoint_entries(S.waypoints.fp_1, 'fp_1'))),
+        sub("Secondary Flight Plan", waypoint_items(build_waypoint_entries(S.waypoints.fp_2, 'fp_2'))),
     })
 
     -- The Pave Spike acquisition modes moved to the Pave Spike menu (Oct 22 2026): PaveSearch.lua builds them, this file still handles them.
@@ -837,9 +886,65 @@ function Wrcs.BuildItem()
     return sub("WRCS Integration", {
         leaf("Target Insert", "agp_wrcs_insert"),
         markers,
+        waypoints,
         leaf("Reset Target Data", "agp_wrcs_reset"),
         mag_var,
     })
+end
+
+--------------------------------------------------------------------------------
+-- Waypoints
+--------------------------------------------------------------------------------
+
+local function waypoint_coordinate_name(lat, lon)
+    local lat_minutes = math.floor(math.abs(lat) * 60 + 0.5)
+    local lon_minutes = math.floor(math.abs(lon) * 60 + 0.5)
+    return string.format("%02d°%02d'%s, %03d°%02d'%s",
+        math.floor(lat_minutes / 60), lat_minutes % 60, lat >= 0 and 'N' or 'S',
+        math.floor(lon_minutes / 60), lon_minutes % 60, lon >= 0 and 'E' or 'W')
+end
+
+local function collect_waypoints()
+    local plans = { fp_1 = {}, fp_2 = {} }
+    local function finite(value)
+        return type(value) == 'number' and value == value and value ~= math.huge and value ~= -math.huge
+    end
+    local jester = GetJester()
+    if not jester or not jester.memory then
+        AGLog.Info('WRCS: cannot collect waypoints, jester or memory unavailable')
+        return plans
+    end
+
+    for number, getter_name in ipairs({ 'GetFlightPlan1', 'GetFlightPlan2' }) do
+        local key = 'fp_' .. number
+        local getter = jester.memory[getter_name]
+        if type(getter) ~= 'function' then
+            AGLog.Info('WRCS: %s unavailable', getter_name)
+        else
+            local ok, flightplan = pcall(getter, jester.memory)
+            if not ok then
+                AGLog.Info('WRCS: %s failed: %s', getter_name, tostring(flightplan))
+            elseif type(flightplan) ~= 'table' or type(flightplan.waypoints) ~= 'table' then
+                AGLog.Info('WRCS: flight plan %d or its waypoints unavailable', number)
+            else
+                for num, waypoint in ipairs(flightplan.waypoints) do
+                    local lat = type(waypoint) == 'table' and waypoint.latitude
+                    local lon = type(waypoint) == 'table' and waypoint.longitude
+                    local alt = type(waypoint) == 'table' and waypoint.alt
+                    if alt == nil then alt = 0 end
+                    if not finite(lat) or not finite(lon) or math.abs(lat) > 90 or math.abs(lon) > 180 or not finite(alt) then
+                        AGLog.Info('WRCS: flight plan %d waypoint %d has invalid coordinates or altitude', number, num)
+                    else
+                        local name = type(waypoint.name) == 'string' and waypoint.name ~= '' and waypoint.name
+                            or waypoint_coordinate_name(lat, lon)
+                        name = num .. ': ' .. name
+                        plans[key]['wp_' .. num] = { lat = lat, lon = lon, alt = alt, name = name, number = num }
+                    end
+                end
+            end
+        end
+    end
+    return plans
 end
 
 --------------------------------------------------------------------------------
@@ -947,6 +1052,21 @@ refresh_dynamic_map_markers = function(acft_lat, acft_lon, fallback_ground, forc
         S.nearest = build_marker_entries(all_m, acft_lat, acft_lon, fallback_ground)
         S.own = build_marker_entries(own_m, acft_lat, acft_lon, fallback_ground)
     end)
+
+    -- Retrieve all waypoints for the primary and secondary flight plans.
+    local ok_w, waypoints = pcall(collect_waypoints)
+    if ok_w then
+        S.waypoints = waypoints
+    else
+        S.waypoints = { fp_1 = {}, fp_2 = {} }
+        AGLog.Info('WRCS: waypoint collection failed: %s', tostring(waypoints))
+    end
+    local waypoint_count = 0
+    for _, plan in pairs(S.waypoints) do
+        for _ in pairs(plan) do waypoint_count = waypoint_count + 1 end
+    end
+    S.waypoints_diag = string.format('%d WAYPOINTS', waypoint_count)
+
     -- How the bare global (what stock reads) looks to ipairs, # and pairs, and the names in it.
     local function describe(label, src)
         local ip, ln, pr, names = 0, -1, 0, {}
@@ -962,11 +1082,18 @@ refresh_dynamic_map_markers = function(acft_lat, acft_lon, fallback_ground, forc
     pcall(function() d_all = describe('all', all_map_markers) end)
     local detail = string.format('refresh #%d t=%d | found own %d all %d, listed own %d near %d | %s | %s | globals %s/%s%s%s',
         S.refresh_n, math.floor(Util.Now()), raw_own, raw_all, #S.own, #S.nearest, d_own, d_all, g_own, g_all, first, ok_b and '' or (' BUILD ERROR ' .. tostring(err_b)))
-    S.diag = string.format('%d marker%s', #S.nearest, #S.nearest == 1 and '' or 's')
+    S.markers_diag = string.format('%d marker%s', #S.nearest, #S.nearest == 1 and '' or 's')
     AGLog.Detail('WRCS: %s', detail)
 
     -- Rebuild the wheel only when the lists changed (or when asked to).
     local sig = {}
+    for _, key in ipairs({ 'fp_1', 'fp_2' }) do
+        sig[#sig + 1] = key
+        for _, e in ipairs(build_waypoint_entries(S.waypoints[key], key)) do
+            sig[#sig + 1] = string.format('%q:%q', e.value, e.label)
+        end
+    end
+    sig[#sig + 1] = '|'
     for _, e in ipairs(S.nearest) do sig[#sig + 1] = e.value end
     sig[#sig + 1] = '|'
     for _, e in ipairs(S.own) do sig[#sig + 1] = e.value end
@@ -1007,6 +1134,32 @@ ListenTo("agp_wrcs_marker", "AGPlus_WrcsMarker", function(task, data_str)
     broadcast_menu_status()
     task:Roger()
     AGLog.Info('WRCS: marker selected -> %s (alt %d ft)', S.marker.name, math.floor(S.marker.alt + 0.5))
+end)
+
+ListenTo("agp_wrcs_waypoint", "AGPlus_WrcsWaypoint", function(task, data_str)
+    local fp_key, wp_key
+    if type(data_str) == 'string' then fp_key, wp_key = data_str:match('^(fp_[12]);(wp_[1-9]%d*)$') end
+    if not fp_key then
+        AGLog.Info('WRCS: waypoint selection failed, invalid key %s', tostring(data_str))
+        task:CantDo()
+        return
+    end
+    local waypoint = S.waypoints[fp_key][wp_key]
+    if not waypoint then
+        AGLog.Info('WRCS: waypoint selection failed, %s not found', data_str)
+        task:CantDo()
+        return
+    end
+    S.marker = {
+        lat = waypoint.lat,
+        lon = waypoint.lon,
+        alt = waypoint.alt,
+        name = waypoint.name,
+    }
+
+    broadcast_menu_status()
+    task:Roger()
+    AGLog.Info('WRCS: waypoint selected -> %s (alt %d ft)', S.marker.name, math.floor(S.marker.alt + 0.5))
 end)
 
 -- Target Insert: freeze, dial the offsets, insert, slave the Pave Spike. The button presses and the
@@ -1093,7 +1246,7 @@ end)
 ListenTo("agp_wrcs_refresh", "AGPlus_WrcsRefresh", function(task)
     local ok, err = pcall(refresh_dynamic_map_markers, S.last_lat, S.last_lon, S.last_fallback, true)
     if not ok then
-        S.diag = 'REFRESH ERROR ' .. tostring(err)
+        S.markers_diag = 'REFRESH ERROR ' .. tostring(err)
         pcall(broadcast_menu_status)
         AGLog.Info('WRCS: refresh error: %s', tostring(err))
     end

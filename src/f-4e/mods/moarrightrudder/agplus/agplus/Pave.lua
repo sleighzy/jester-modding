@@ -121,12 +121,21 @@ end
 --------------------------------------------------------------------------------
 
 -- Pod camera direction (unit vector, NED world frame) as azimuth / elevation in degrees.
-local function pod_angles()
+-- require_valid rejects direction vectors whose length is not approximately one.
+local function pod_angles(require_valid)
     local ok, x, y, z = pcall(function()
         local p = GetProperty(PS, 'Pod Camera Direction')
         return num(p.x), num(p.y), num(p.z)
     end)
-    if not ok or not x or not y or not z then return nil end
+    if not ok then return nil, nil, 'read failed: ' .. tostring(x) end
+    if not x or not y or not z then return nil, nil, 'missing or invalid direction components' end
+    -- Check that the camera direction is a usable unit vector, its length should be near 1.
+    if require_valid then
+        local length = math.sqrt(x * x + y * y + z * z)
+        if length ~= length or length < 0.9 or length > 1.1 then
+            return nil, nil, string.format('invalid direction length %.3f (%.3f, %.3f, %.3f)', length, x, y, z)
+        end
+    end
     return math.deg(math.atan2(y, x)) % 360, math.deg(math.asin(clamp(-z, -1, 1)))
 end
 
@@ -275,10 +284,18 @@ local function pod_state()
     return table.concat(out, ' ')
 end
 
+local last_trigger_t = -100
+local function trigger_ready()
+    local ok, ready = pcall(PaveSpike.IsReady)
+    if not ok then AGLog.Info('pave: WRCS trigger readiness read failed: %s', tostring(ready)) end
+    return ok and ready
+end
+
 -- Released -> half action -> released toggles ACQUISITION / TRACK (stock Pave Spike does exactly this). Logged so a trigger that
 -- never reaches the pod can be told from one that did and had no effect (Oct 15 2026: look there left the pod in ACQUISITION).
-local last_trigger_t = -100
-local function send_trigger()
+-- For guarded WRCS requests, guard checks that the request is still valid when the task starts; required_mode is the pod mode
+-- required at that point (defaults to acquisition). cancelled is called if a guarded task is discarded before triggering.
+local function send_trigger(guard, cancelled, required_mode)
     last_trigger_t = Util.Now()
     local function note(what)
         local st
@@ -287,19 +304,33 @@ local function send_trigger()
     end
     local ok, err = pcall(function()
         local t = Task:new():ClickSequenceFast('Antenna Trigger', 'RELEASED', 'HALF_ACTION', 'RELEASED')
-        pcall(function() t:AddOnActivationCallback(function() note('started') end) end)
+        t:AddOnActivationCallback(function()
+            if guard then
+                -- A queued task may start long after the acquisition or pod mode changed.
+                if not guard() or op_mode() ~= (required_mode or 0) or Pave.JobActive() or not trigger_ready() then
+                    while #t.actions_queue > 0 do table.remove(t.actions_queue) end
+                    AGLog.Info('pave: queued WRCS trigger cancelled; pod state no longer valid')
+                    if cancelled then cancelled() end
+                    return
+                end
+                guard = nil
+            end
+            note('started')
+        end)
         pcall(function() t:AddOnFinishedCallback(function() note('finished') end) end)
         pcall(function() t:AddOnCancelledCallback(function() note('cancelled') end) end)
         GetJester():AddTask(t)
     end)
     AGLog.Info('pave: track trigger sequence queued%s', ok and '' or (' FAILED: ' .. tostring(err)))
+    if not ok then return false, tostring(err) end
+    return true
 end
 
 -- Oct 16 2026: the trigger does nothing while the WSO scope is on the radar display (screen=radar in every failing mission,
 -- screen=tv in every working one). When it is not on tv, a task of its own switches it and the trigger goes out about 1.2 s
 -- later from the behavior tick. Never a Wait inside the task: Task:Wait with a plain number jammed Jester's queue (the first
 -- try, same day). keep_screen = true (the cage press) leaves the screen alone.
-local trigger_after = nil
+local trigger_after, trigger_guard, trigger_cancelled, trigger_mode = nil, nil, nil, nil
 
 -- Puts the WSO scope on TV when it is not (a task click). Returns true when a switch was ordered. Used by the track trigger
 -- below and, since Oct 19 2026, by the laser code Enter press, so the scope is already on TV before any search is asked for.
@@ -315,13 +346,16 @@ local function ensure_tv_screen(why)
     return false
 end
 
-local function trigger_half_action(keep_screen)
-    if trigger_after then return end
+local function trigger_half_action(keep_screen, guard, cancelled, required_mode)
+    if trigger_after then return false, 'trigger already delayed' end
     if not keep_screen and ensure_tv_screen('the track trigger follows') then
         trigger_after = Util.Now() + 1.2
-        return
+        trigger_guard = guard
+        trigger_cancelled = cancelled
+        trigger_mode = required_mode
+        return true
     end
-    send_trigger()
+    return send_trigger(guard, cancelled, required_mode)
 end
 
 local function say(phrase)
@@ -588,6 +622,38 @@ function Pave.TriggerBusy()
     return (inst and inst.job and inst.job.phase == 'engage') and true or false
 end
 
+function Pave.PodAngles() return pod_angles(true) end
+function Pave.OperationMode() return op_mode() end
+
+function Pave.CancelAreaTrackRequest()
+    if trigger_guard then
+        trigger_after, trigger_guard, trigger_cancelled, trigger_mode = nil, nil, nil, nil
+        AGLog.Info('pave: delayed WRCS trigger cancelled')
+    end
+end
+
+local function request_wrcs_trigger(required_mode, guard, cancelled)
+    if not live() then return false, 'Pave behavior unavailable' end
+    if not PaveSpike.IsReady() then return false, 'pod not ready' end
+    if op_mode() ~= required_mode then return false, 'pod mode changed' end
+    if Pave.JobActive() then return false, 'pod job active' end
+    if Pave.TriggerBusy() then return false, 'trigger busy' end
+    if Pave.ReleaseHeld() then return false, 'weapon release held' end
+    if not guard() then return false, 'acquisition guard not satisfied' end
+    return trigger_half_action(false, guard, cancelled, required_mode)
+end
+
+-- The half action toggles track off if already in track.
+function Pave.RequestAreaTrack(guard, cancelled, mode)
+    if mode ~= 0 and mode ~= 2 then return false, 'pod not in acquisition or MEMORY' end
+    return request_wrcs_trigger(mode, guard, cancelled)
+end
+
+function Pave.RequestAcquisition(guard, cancelled, mode)
+    if mode ~= 1 and mode ~= 2 then return false, 'pod not in TRACK or MEMORY' end
+    return request_wrcs_trigger(mode, guard, cancelled)
+end
+
 -- Start steering the pod to a world point. get() returns the point {x, y, z} each time it is asked (a moving target can
 -- hand back a fresh position), or nil when the target is gone. L is a fresh look file read, if the caller has one.
 -- opts: continuous = keep following the point until stopped (no arrival), quiet = no speech at the end, timeout = seconds.
@@ -718,6 +784,8 @@ end
 function Pave.Reset(task)
     lt_wait = nil
     last_look = nil
+    local Wrcs = package.loaded['agplus.Wrcs']
+    if Wrcs then Wrcs.CancelAcquisition('pod reset') end
     local Search = package.loaded['agplus.PaveSearch']
     if Search then Search.Cancel() end
     local inst = live()
@@ -1108,6 +1176,9 @@ function PaveBehavior:Tick()
         self.job = nil
         self.dm_last, self.code_at = nil, nil
         trigger_after = nil
+        trigger_guard = nil
+        trigger_cancelled = nil
+        trigger_mode = nil
         self.stick.x, self.stick.y = 0, 0
         return
     end
@@ -1119,7 +1190,19 @@ function PaveBehavior:Tick()
 
     if trigger_after and Util.Now() >= trigger_after then
         trigger_after = nil
-        send_trigger()
+        local guard = trigger_guard
+        local cancelled = trigger_cancelled
+        local required_mode = trigger_mode
+        trigger_guard = nil
+        trigger_cancelled = nil
+        trigger_mode = nil
+        if not guard or (guard() and op_mode() == (required_mode or 0) and not Pave.JobActive() and trigger_ready()) then
+            local ok = send_trigger(guard, cancelled, required_mode)
+            if not ok and cancelled then cancelled() end
+        else
+            AGLog.Info('pave: delayed track trigger cancelled; acquisition no longer valid')
+            if cancelled then cancelled() end
+        end
     end
 
     if cage_zoom_until then

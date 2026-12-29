@@ -4,6 +4,7 @@
 --                                  (look there, ground spot).
 --   Logs\pavespike_units.txt       once a second, only while the Jester side asks (pavespike_units_req.txt): ground units
 --                                  with position, side, type, name and heading. Used by search, hold and laser masking.
+--   Logs\pavespike_wrcs_pos.txt    ownship and converted WRCS target coordinates, while an acquisition is pending.
 do
     if PAVEPROBE_FEED_LOADED then return end
     PAVEPROBE_FEED_LOADED = true
@@ -16,6 +17,10 @@ do
     w('loaded, writing ' .. PATH)
 
     local last_t = -1
+
+    local function finite(n)
+        return type(n) == 'number' and n == n and math.abs(n) < math.huge
+    end
 
     local function v3(v)
         if type(v) ~= 'table' then return 'nil' end
@@ -123,6 +128,65 @@ do
         if f then f:write(table.concat(out, '\n') .. '\n') f:close() end
     end
 
+    -- Ownship position and DCS coordinates for WRCS target location for Pave Spike WRCS acquisition.
+    -- Read the aircraft’s current position directly in those same coordinates—ownship latitude/longitude is not converted.
+    -- Wrcs.lua uses both positions and target altitude to calculate the direction to the target, then compares it with the pod’s direction.
+    -- That lets it wait until the pod is near the target and stable before requesting TRACK.
+    -- Written up to 10 times a second, and only while the Jester side keeps requesting it
+    -- (it rewrites Logs\pavespike_wrcs_req.txt with the model time while an acquisition needs it).
+    local WRCS_REQ = lfs.writedir() .. [[Logs\pavespike_wrcs_req.txt]]
+    local WRCS_POS = lfs.writedir() .. [[Logs\pavespike_wrcs_pos.txt]]
+    local wrcs_id, wrcs_requested, wrcs_lat, wrcs_lon, wrcs_target, wrcs_file_error
+
+    local function write_wrcs(t)
+        local f = io.open(WRCS_REQ, 'r')
+        if not f then return end
+        local text = f:read('*a')
+        f:close()
+        if not text or not text:find('\nEND', 1, true) then return end
+        local id, requested, lat, lon = (text or ''):match('^W1 id=(%d+) t=([%d%.]+) lat=([%-%d%.]+) lon=([%-%d%.]+)')
+        requested, lat, lon = tonumber(requested), tonumber(lat), tonumber(lon)
+        if not id or not finite(requested) or not finite(lat) or not finite(lon)
+            or math.abs(lat) > 90 or math.abs(lon) > 180 or t < requested - 2 or t - requested >= 4 then return end
+        if id ~= wrcs_id or requested ~= wrcs_requested or lat ~= wrcs_lat or lon ~= wrcs_lon then
+            wrcs_id, wrcs_requested, wrcs_lat, wrcs_lon, wrcs_target = id, requested, lat, lon, nil
+        end
+        local failure
+        if not wrcs_target then
+            if type(LoGeoCoordinatesToLoCoordinates) ~= 'function' then
+                failure = 'DCS coordinate conversion unavailable'
+            else
+                -- Convert the selected WRCS target’s latitude/longitude into DCS world coordinates
+                local ok, result = pcall(LoGeoCoordinatesToLoCoordinates, lon, lat)
+                if ok and type(result) == 'table' and finite(result.x) and finite(result.z) then
+                    wrcs_target = { x = result.x, z = result.z }
+                else
+                    failure = 'DCS coordinate conversion failed: ' .. tostring(result)
+                end
+            end
+        end
+        local self_data = LoGetSelfData and LoGetSelfData()
+        local pos = self_data and self_data.Position
+        if not failure and not (type(pos) == 'table' and finite(pos.x) and finite(pos.y) and finite(pos.z)) then
+            failure = 'aircraft world position unavailable'
+        end
+        local out, err = io.open(WRCS_POS, 'w')
+        if not out then
+            if not wrcs_file_error then w('WRCS coordinate feed write failed: ' .. tostring(err)) end
+            wrcs_file_error = true
+            return
+        end
+        wrcs_file_error = false
+        out:write(string.format('W1 id=%s t=%.3f\n', id, t))
+        if failure then
+            out:write('ERROR ' .. failure:gsub('[\r\n]', ' ') .. '\n')
+        else
+            out:write(string.format('OK %.2f %.2f %.2f %.2f %.2f\n', pos.x, pos.y, pos.z, wrcs_target.x, wrcs_target.z))
+        end
+        out:write('END\n')
+        out:close()
+    end
+
     local function tick()
         local t = LoGetModelTime and LoGetModelTime() or 0
         if t < START_DELAY then return end
@@ -132,6 +196,7 @@ do
         end
         if t - last_t < PERIOD and t >= last_t then return end
         last_t = t
+        write_wrcs(t)
         local out = build(t)
         out[#out + 1] = 'END'
         local f = io.open(PATH, 'w')

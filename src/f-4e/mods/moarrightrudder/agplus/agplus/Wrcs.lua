@@ -5,11 +5,13 @@
 require('base.Interactions')
 local Class = require('base.Class')
 local Behavior = require('base.Behavior')
+local Task = require('base.Task')
 local Config = require('agplus.Config')
 local AGLog = require('agplus.Log')
 local Util = require('agplus.Util')
 local Menu = require('agplus.Menu')
 local Mode = require('agplus.Mode')
+local Dbg = require('agplus.PaveDebug')
 
 local Wrcs = {}
 
@@ -31,6 +33,10 @@ local CMD_RANGE_DRUM   = 3033 -- WEAPONS_WRCS_Range
 local FT_PER_NM = 6076.1155
 local RAD_TO_DEG = 180.0 / math.pi
 local DEG_TO_RAD = math.pi / 180.0
+local WRCS_REQ_FILE = (Config.PAYLOAD_FEED or ''):gsub('agplus_payload%.txt$', 'pavespike_wrcs_req.txt')
+local WRCS_POS_FILE = (Config.PAYLOAD_FEED or ''):gsub('agplus_payload%.txt$', 'pavespike_wrcs_pos.txt')
+local acquisition_seq = 0
+local click_weapons
 
 -- Magnetic declination by DCS map (values from MOOSE UTILS.GetMagneticDeclination),
 -- identified by the aircraft's latitude and longitude.
@@ -62,6 +68,10 @@ local S = {
     dials_settled = false,
     settle_wait = nil,
     tgt_ns = nil, tgt_ew = nil, tgt_alt = nil,
+    insert_target = nil,
+    insert_prepare = nil,
+    insert_dial_task = nil,
+    acquisition = nil,
     reset_stage = nil,            -- Reset button hold counter
     last_lat = 0, last_lon = 0, last_fallback = 0,
     nearest = {}, own = {},       -- marker menu entries { label, value }
@@ -70,6 +80,27 @@ local S = {
     markers_diag = 'no markers scanned yet',
     waypoints_diag = '0 WAYPOINTS',
 }
+
+function Wrcs.CancelAcquisition(reason)
+    if S.acquisition or S.insert_target then
+        AGLog.Info('WRCS: automatic area track cancelled (%s)', reason)
+    end
+    S.acquisition = nil
+    S.insert_target = nil
+    S.insert_prepare = nil
+    S.insert_dial_task = nil
+    local pave = package.loaded['agplus.Pave']
+    if pave then pave.CancelAreaTrackRequest() end
+    if S.insert_stage then
+        if S.insert_stage > 58 then
+            click_weapons("CURSOR_CTRL_PANEL_WSO_FREEZE_BUTTON", CMD_FREEZE, 0)
+        elseif S.insert_stage <= 1 then
+            click_weapons("CURSOR_CTRL_PANEL_WSO_TGT_INSERT_BUTTON", CMD_INSERT, 0)
+        end
+        S.insert_stage, S.dials_settled, S.settle_wait = nil, false, nil
+        S.tgt_ns, S.tgt_ew, S.tgt_alt = nil, nil, nil
+    end
+end
 
 local function round_1dec(val)
     return math.floor(val * 10.0 + (val >= 0 and 0.5 or -0.5)) / 10.0
@@ -682,7 +713,7 @@ end
 -- The pod's acquisition mode as text ('12 Vis', '9 Vis', 'WRCS') for the Pave Spike menu: read from the cockpit switch when its state can be
 -- told, otherwise the last mode Jester set from the menu.
 local acq_logged = false
-function Wrcs.AcqText()
+function Wrcs.AcqText(require_observed)
     local raw
     pcall(function() raw = GetJester():GetCockpit():GetManipulator('TGP Acquisition Mode'):GetState() end)
     if raw ~= nil and not acq_logged then
@@ -697,6 +728,7 @@ function Wrcs.AcqText()
     if n then
         if n < 0.25 then return '12 Vis' elseif n > 0.75 then return '9 Vis' else return 'WRCS' end
     end
+    if require_observed then return nil end
     local m = S.acq_mode or 'WRCS'
     return (m == '12-VIS' and '12 Vis') or (m == '9-VIS' and '9 Vis') or 'WRCS'
 end
@@ -708,7 +740,7 @@ local function set_acq_switch(value)
     end)
 end
 
-local function click_weapons(command_name, fallback_id, value)
+click_weapons = function(command_name, fallback_id, value)
     pcall(function()
         ClickRaw((devices and devices.WEAPONS) or DEV_WEAPONS,
                  (device_commands and device_commands[command_name]) or fallback_id, value)
@@ -1162,20 +1194,9 @@ ListenTo("agp_wrcs_waypoint", "AGPlus_WrcsWaypoint", function(task, data_str)
     AGLog.Info('WRCS: waypoint selected -> %s (alt %d ft)', S.marker.name, math.floor(S.marker.alt + 0.5))
 end)
 
--- Target Insert: freeze, dial the offsets, insert, slave the Pave Spike. The button presses and the
--- wait for the dials are done by the state machine in Tick.
-ListenTo("agp_wrcs_insert", "AGPlus_WrcsInsert", function(task)
+local function aircraft_position()
     local jester = GetJester()
-    if not jester or not jester.awareness then
-        task:CantDo()
-        return
-    end
-
-    -- Jester answers in the negative when no marker is selected.
-    if not S.marker then
-        task:CantDo()
-        return
-    end
+    if not jester or not jester.awareness then return nil, nil, 'aircraft position unavailable' end
 
     local obs_lat = jester.awareness:GetObservation("latitude")
     local obs_lon = jester.awareness:GetObservation("longitude")
@@ -1183,30 +1204,33 @@ ListenTo("agp_wrcs_insert", "AGPlus_WrcsInsert", function(task)
     local acft_lon = obs_lon and (obs_lon.value * RAD_TO_DEG) or 0
     if acft_lat == 0 or acft_lon == 0 then
         -- No usable position: refuse rather than insert offsets measured from a made-up point.
-        task:CantDo()
-        AGLog.Info('WRCS: Target Insert refused, aircraft position unavailable')
-        return
+        return nil, nil, 'aircraft position unavailable'
     end
 
-    local delta_n_ft, delta_e_ft, _, dist_nm = compute_marker_geometry(acft_lat, acft_lon, S.marker.lat, S.marker.lon)
+    return acft_lat, acft_lon
+end
 
-    -- Physical WRCS offset dial range limit (+/- 99,900 ft)
+local function validate_insert_target(target)
+    local acft_lat, acft_lon, reason = aircraft_position()
+    if not acft_lat then return nil, reason end
+
+    local delta_n_ft, delta_e_ft, _, dist_nm = compute_marker_geometry(acft_lat, acft_lon, target.lat, target.lon)
+
+    -- Physical WRCS offset dial range limit (+/- 99,900 ft).
     if math.abs(delta_n_ft) > 99900.0 or math.abs(delta_e_ft) > 99900.0 then
-        local spoken = false
-        if task and type(task.Say) == "function" then
-            spoken = pcall(function() task:Say("Lantirn/toofar") end)
-        end
-        if not spoken then task:CantDo() end
+        return nil, 'target out of range', dist_nm
+    end
 
-        pcall(function()
-            if PrintMessage then
-                PrintMessage(string.format("WRCS: target '%s' is too far (%.1f NM). Maximum WRCS offset is 16.4 NM.", S.marker.name or "TGT", dist_nm))
-            end
-        end)
+    return true
+end
 
-        broadcast_menu_status()
-        AGLog.Info('WRCS: Target Insert rejected, target out of range (%.1f NM > 16.4 NM)', dist_nm)
-        return
+local function insert_values(target)
+    local acft_lat, acft_lon, reason = aircraft_position()
+    if not acft_lat then return nil, reason end
+
+    local delta_n_ft, delta_e_ft, _, dist_nm = compute_marker_geometry(acft_lat, acft_lon, target.lat, target.lon)
+    if math.abs(delta_n_ft) > 99900.0 or math.abs(delta_e_ft) > 99900.0 then
+        return nil, 'target out of range', dist_nm
     end
 
     -- Rotate the true north / east offsets into the magnetic frame: the WRCS applies its own variation
@@ -1218,29 +1242,56 @@ ListenTo("agp_wrcs_insert", "AGPlus_WrcsInsert", function(task)
     local mag_n_ft = delta_n_ft * cos_dec + delta_e_ft * sin_dec
     local mag_e_ft = -delta_n_ft * sin_dec + delta_e_ft * cos_dec
 
-    -- Dial values: raw feet (the knob handles the x100 scaling itself).
+    -- Dial values are raw feet; the knob handles the x100 scaling itself.
     local ns_val = math.floor(mag_n_ft + 0.5)
     local ew_val = math.floor(mag_e_ft + 0.5)
-    local alt_val = math.floor(S.marker.alt + 0.5)
+    local alt_val = math.floor(target.alt + 0.5)
+    return {
+        ns = ns_val,
+        ew = ew_val,
+        alt = alt_val,
+        dist = dist_nm,
+        variation = mag_dec_deg,
+        source = S.var_source,
+    }
+end
+
+-- Target Insert prepares the pod, freezes the WRCS reference, dials the offsets and altitude, then inserts the target.
+-- The button presses and dial wait are handled by the state machine in Tick.
+ListenTo("agp_wrcs_insert", "AGPlus_WrcsInsert", function(task)
+    -- Jester answers in the negative when no marker is selected.
+    if not S.marker then task:CantDo(); return end
+    -- Check position and range before changing pod mode; calculate magnetic offsets only after preparation.
+    local valid, reason, dist_nm = validate_insert_target(S.marker)
+    if not valid then
+        local spoken = false
+        if reason == 'target out of range' then
+            spoken = pcall(function() task:Say("Lantirn/toofar") end)
+        end
+        if not spoken then task:CantDo() end
+        if dist_nm then
+            pcall(function()
+                if PrintMessage then
+                    PrintMessage(string.format("WRCS: target '%s' is too far (%.1f NM). Maximum WRCS offset is 16.4 NM.", S.marker.name or "TGT", dist_nm))
+                end
+            end)
+            broadcast_menu_status()
+            AGLog.Info('WRCS: Target Insert rejected, target out of range (%.1f NM > 16.4 NM)', dist_nm)
+        else
+            AGLog.Info('WRCS: Target Insert refused, %s', reason)
+        end
+        return
+    end
+
+    Wrcs.CancelAcquisition('new Target Insert')
+    S.insert_target = { lat = S.marker.lat, lon = S.marker.lon, alt = S.marker.alt, name = S.marker.name }
+    S.insert_prepare = { started = Util.Now() }
 
     -- Slave the Pave Spike to the WRCS.
     set_acq_switch(0.5)
     S.acq_mode = "WRCS"
-
-    -- Freeze button: pressed here, released by the state machine.
-    click_weapons("CURSOR_CTRL_PANEL_WSO_FREEZE_BUTTON", CMD_FREEZE, 1)
-
-    -- Dial offsets (queued, they run after this handler returns).
-    task:Click("North/South Offset", tostring(ns_val))
-    task:Click("East/West Offset", tostring(ew_val))
-    task:Click("Target Alt/Range", tostring(alt_val))
-
-    S.tgt_ns, S.tgt_ew, S.tgt_alt = ns_val, ew_val, alt_val
-    S.insert_stage = 60            -- freeze press, counts down
-    S.dials_settled = false
-
     task:Roger()
-    AGLog.Info('WRCS: Target Insert NS=%d EW=%d ALT=%d dist=%.1f NM var=%.1f (%s)', ns_val, ew_val, alt_val, dist_nm, mag_dec_deg, S.var_source or "?")
+    AGLog.Info('WRCS: preparing pod for Target Insert')
 end)
 
 ListenTo("agp_wrcs_refresh", "AGPlus_WrcsRefresh", function(task)
@@ -1256,6 +1307,7 @@ end)
 -- Reset Target Data: press the Reset button, hold it a few ticks (Tick releases it), clear the insert
 -- sequence. The selected marker is kept for a quick re-insert.
 ListenTo("agp_wrcs_reset", "AGPlus_WrcsReset", function(task)
+    Wrcs.CancelAcquisition('Target Data reset')
     S.insert_stage = nil
     S.dials_settled = false
     S.settle_wait = nil
@@ -1301,6 +1353,7 @@ end)
 ListenTo("agp_wrcs_psmode", "AGPlus_WrcsPsMode", function(task, mode_id)
     local mode = PS_MODES[tostring(mode_id)]
     if not mode then task:CantDo() return end
+    if mode.label ~= 'WRCS' then Wrcs.CancelAcquisition('acquisition mode changed') end
     set_acq_switch(mode.value)
     S.acq_mode = mode.label
     broadcast_menu_status()
@@ -1323,36 +1376,385 @@ function PaveSpikeWRCS:Constructor()
     self.tick_counter = 0
 end
 
+local function finite(n)
+    return type(n) == 'number' and n == n and math.abs(n) < math.huge
+end
+
+local function dial_feet(value)
+    if type(value) == 'number' then return finite(value) and value or nil end
+    if type(value) ~= 'string' then return nil end
+    local number = tonumber(value) or tonumber(value:match('^%s*([%+%-]?[%d%.]+)%s*[fF][tT]%s*$'))
+    return finite(number) and number or nil
+end
+
+local function request_acquisition_position(a, now)
+    local file, err = io.open(WRCS_REQ_FILE, 'w')
+    if not file then return nil, 'cannot write coordinate request: ' .. tostring(err) end
+    local ok, write_err = file:write(string.format('W1 id=%s t=%.3f lat=%.8f lon=%.8f\nEND\n',
+        a.position_id, now, a.target.lat, a.target.lon))
+    local closed, close_err = file:close()
+    if not ok or not closed then return nil, 'cannot write coordinate request: ' .. tostring(write_err or close_err) end
+    return true
+end
+
+-- Read the ownship and target positions from the WRCS coordinate feed.
+local function acquisition_position(acq, now)
+    -- Keep the Export feed active while acquisition is running.
+    if not acq.position_requested or now < acq.position_request_t or now - acq.position_request_t >= 1 then
+        local ok, err = request_acquisition_position(acq, now)
+        if not ok then return nil, err end
+        acq.position_requested = true
+        acq.position_request_t = now
+    end
+    local file, err = io.open(WRCS_POS_FILE, 'r')
+    if not file then return nil, 'coordinate feed unavailable: ' .. tostring(err) end
+    local text = file:read('*a')
+    file:close()
+    if not text or not text:find('\nEND', 1, true) then return nil, 'coordinate feed incomplete' end
+    local id, sample_time = text:match('^W1 id=(%d+) t=([%d%.]+)')
+    if id ~= acq.position_id then return nil, 'waiting for coordinate conversion' end
+    local age = now - (tonumber(sample_time) or -math.huge)
+    if age < -2 or age > 1.5 or tonumber(sample_time) < acq.started - 0.01 then
+        return nil, string.format('coordinate feed stale (%.1f s)', age)
+    end
+    local failure = text:match('\nERROR ([^\n]+)')
+    if failure then return nil, 'coordinate conversion failed: ' .. failure end
+    local x, y, z, tx, tz = text:match('\nOK ([%-%d%.]+) ([%-%d%.]+) ([%-%d%.]+) ([%-%d%.]+) ([%-%d%.]+)')
+    x, y, z, tx, tz = tonumber(x), tonumber(y), tonumber(z), tonumber(tx), tonumber(tz)
+    if not (finite(x) and finite(y) and finite(z) and finite(tx) and finite(tz)) then
+        return nil, 'invalid coordinate feed'
+    end
+    return { x = x, y = y, z = z, tx = tx, tz = tz, t = tonumber(sample_time) }
+end
+
+-- Measure how far the pod’s pointing direction is from the selected WRCS target.
+-- It reads the pod angles and the coordinate feed, calculates the target’s azimuth and elevation from the aircraft,
+-- then returns the angular errors between those directions. If either input is unavailable, it returns an error reason instead.
+local function acquisition_sample(acq, pave, now)
+    local target = acq.target
+    local pod_az, pod_el, reason = pave.PodAngles()
+    if not finite(pod_az) or not finite(pod_el) then
+        return nil, nil, nil, 'pod direction unavailable: ' .. tostring(reason or 'invalid angles')
+    end
+    local position, position_err = acquisition_position(acq, now)
+    if not position then return nil, nil, nil, position_err end
+    -- DCS world axes are map-grid axes, not geographic north and east.
+    local north, east = position.tx - position.x, position.tz - position.z
+    local horizontal_m = math.sqrt(north * north + east * east)
+    local want_az = math.deg(math.atan2(east, north))
+    local want_el = math.deg(math.atan2(target.alt * 0.3048 - position.y, horizontal_m))
+    return ((want_az - pod_az + 180) % 360) - 180, want_el - pod_el, pod_el, nil, position
+end
+
+local function acquisition_log(acq, now, fmt, ...)
+    if acq.log_t and now >= acq.log_t and now - acq.log_t < 5 then return end
+    acq.log_t = now
+    AGLog.Info('WRCS: acquisition t=%.1fs ' .. fmt, now - acq.started, ...)
+end
+
+local function invalidate_acquisition_request(a, pave)
+    if a.track_token then
+        a.track_token, a.requested = nil, false
+        pave.CancelAreaTrackRequest()
+    end
+end
+
+local function queue_insert_dials(prep, pave)
+    if prep.dial_queued then return end
+    local target = S.insert_target
+    local dial_task = Task:new()
+    prep.dial_queued, S.insert_dial_task = true, dial_task
+    local ok, err = pcall(function()
+        dial_task:Then(function()
+            if S.insert_dial_task ~= dial_task or S.insert_prepare ~= prep or S.insert_target ~= target then return end
+            if Wrcs.AcqText(true) ~= 'WRCS' or pave.OperationMode() ~= 0
+                or pave.JobActive() or pave.ReleaseHeld() then
+                prep.dial_queued, S.insert_dial_task = false, nil
+                return
+            end
+            -- Calculate magnetic offsets once, using the current position just before freezing the reference.
+            local read_ok, values, reason = pcall(insert_values, target)
+            if not read_ok then reason, values = tostring(values), nil end
+            if not values then
+                AGLog.Info('WRCS: Target Insert failed after preparation: %s', reason)
+                Wrcs.CancelAcquisition(reason)
+                Dbg.Notice('WRCS: Target Insert failed: ' .. reason, 5)
+                return
+            end
+            local built, build_err = pcall(function()
+                -- Queue the dial changes; the Jester task executes them after this callback returns.
+                dial_task:Click("North/South Offset", tostring(values.ns))
+                dial_task:Click("East/West Offset", tostring(values.ew))
+                dial_task:Click("Target Alt/Range", tostring(values.alt))
+            end)
+            if not built then
+                while #dial_task.actions_queue > 1 do table.remove(dial_task.actions_queue) end
+                AGLog.Info('WRCS: Target Insert dial task failed: %s', tostring(build_err))
+                Wrcs.CancelAcquisition('dial task failed')
+                Dbg.Notice('WRCS: Target Insert dial task failed', 5)
+                return
+            end
+            -- Press freeze now; the state machine releases it after a few ticks.
+            click_weapons("CURSOR_CTRL_PANEL_WSO_FREEZE_BUTTON", CMD_FREEZE, 1)
+            S.tgt_ns, S.tgt_ew, S.tgt_alt = values.ns, values.ew, values.alt
+            S.insert_stage, S.dials_settled, S.insert_prepare = 60, false, nil
+            AGLog.Info('WRCS: Target Insert NS=%d EW=%d ALT=%d dist=%.1f NM var=%.1f (%s)',
+                values.ns, values.ew, values.alt, values.dist, values.variation, values.source or '?')
+        end)
+        dial_task:AddOnActivationCallback(function()
+            if S.insert_dial_task ~= dial_task or S.insert_target ~= target then
+                while #dial_task.actions_queue > 0 do table.remove(dial_task.actions_queue) end
+            end
+        end)
+        dial_task:AddOnFinishedCallback(function()
+            if S.insert_dial_task == dial_task then S.insert_dial_task = nil end
+        end)
+        dial_task:AddOnCancelledCallback(function()
+            if S.insert_dial_task == dial_task then
+                AGLog.Info('WRCS: Target Insert dial task cancelled')
+                Wrcs.CancelAcquisition('dial task cancelled')
+                Dbg.Notice('WRCS: Target Insert dial task cancelled', 5)
+            end
+        end)
+        GetJester():AddTask(dial_task)
+    end)
+    if not ok then
+        AGLog.Info('WRCS: Target Insert could not queue dial task: %s', tostring(err))
+        Wrcs.CancelAcquisition('dial task queue failed')
+        Dbg.Notice('WRCS: Target Insert dial task failed', 5)
+    end
+end
+
+local function prepare_insert()
+    local now = Util.Now()
+    local prep = S.insert_prepare
+    if not prep then return end
+    if now - prep.started > 20 or now < prep.started then
+        AGLog.Info('WRCS: Target Insert preparation timed out (source=%s, pod mode=%s, blocked=%s)',
+            tostring(Wrcs.AcqText(true)),
+            tostring(package.loaded['agplus.Pave'] and package.loaded['agplus.Pave'].OperationMode()),
+            tostring(prep.blocked))
+        Wrcs.CancelAcquisition('Target Insert preparation timed out')
+        Dbg.Notice('WRCS: Target Insert preparation timed out', 5)
+        return false
+    end
+    local pave = package.loaded['agplus.Pave']
+    if not pave then prep.blocked = 'Pave module unavailable'; return false end
+    if Wrcs.AcqText(true) ~= 'WRCS' then
+        prep.blocked = 'WRCS source not confirmed'
+        prep.dial_queued, S.insert_dial_task = false, nil
+        if prep.token then
+            prep.pending, prep.token = false, nil
+            pave.CancelAreaTrackRequest()
+        end
+        return false
+    end
+    local mode = pave.OperationMode()
+    if mode ~= prep.mode then
+        prep.mode, prep.pending, prep.token = mode, false, nil
+        prep.dial_queued, S.insert_dial_task = false, nil
+        pave.CancelAreaTrackRequest()
+        AGLog.Info('WRCS: Target Insert preparation pod mode=%s', tostring(mode))
+    end
+    if pave.JobActive() or pave.ReleaseHeld() then
+        prep.blocked = pave.JobActive() and 'pod job active' or 'weapon release held'
+        prep.dial_queued, S.insert_dial_task = false, nil
+        if prep.token then
+            prep.pending, prep.token = false, nil
+            pave.CancelAreaTrackRequest()
+        end
+        return false
+    end
+    if mode == 0 then
+        if not prep.dial_queued then
+            AGLog.Info('WRCS: WRCS source and pod acquisition mode confirmed')
+            queue_insert_dials(prep, pave)
+        end
+        return
+    end
+    if mode ~= 1 and mode ~= 2 then prep.blocked = 'pod operation mode unavailable'; return false end
+    if prep.pending then prep.blocked = 'waiting for pod mode to change'; return false end
+    local token = {}
+    prep.token = token
+    local function guard()
+        return S.insert_prepare == prep and prep.token == token and S.insert_stage == nil
+            and S.insert_target ~= nil and Util.Now() >= prep.started and Util.Now() - prep.started <= 20
+            and Wrcs.AcqText(true) == 'WRCS' and pave.OperationMode() == mode
+            and not pave.JobActive() and not pave.ReleaseHeld()
+    end
+    local function cancelled()
+        if S.insert_prepare == prep and prep.token == token then
+            prep.pending, prep.token = false, nil
+        end
+    end
+    prep.pending = true
+    local requested, reason = pave.RequestAcquisition(guard, cancelled, mode)
+    if requested then
+        AGLog.Info('WRCS: requesting pod acquisition from mode %s', tostring(mode))
+    else
+        prep.pending, prep.token = false, nil
+        if reason ~= prep.blocked then
+            AGLog.Info('WRCS: pod acquisition request blocked: %s', tostring(reason))
+            prep.blocked = reason
+        end
+    end
+    return false
+end
+
+-- Run the WRCS acquisition process, checking for timeouts, pod mode changes, and updating acquisition state.
+local function run_acquisition()
+    local acq = S.acquisition
+    if not acq then return end
+    local now = Util.Now()
+    local timeout = Config.PAVE_SLEW_MAX_S or 120
+    if now - acq.started > timeout then
+        Wrcs.CancelAcquisition(string.format('area track not confirmed within %.0f seconds', timeout))
+        Dbg.Notice('WRCS: Area track not confirmed', 5)
+        return
+    end
+    local pave = package.loaded['agplus.Pave']
+    if Wrcs.AcqText() ~= 'WRCS' or (pave and pave.JobActive()) then
+        Wrcs.CancelAcquisition('pod control changed')
+        return
+    end
+    if not pave then
+        acquisition_log(acq, now, 'Pave module unavailable')
+        return
+    end
+    local mode = pave.OperationMode()
+    if acq.requested and mode == 1 then
+        AGLog.Info('WRCS: pod entered area track during acquisition of %s', tostring(acq.target.name))
+        S.acquisition = nil
+        return
+    end
+    if mode ~= acq.last_mode then
+        invalidate_acquisition_request(acq, pave)
+        acq.last_mode = mode
+        acq.last_t, acq.last_position_t, acq.settled, acq.settled_since, acq.ready = nil, nil, 0, nil, false
+    end
+    -- Take samples to decide when the pod is near the target and stable enough to request TRACK.
+    local az, el, pod_el, reason, position = acquisition_sample(acq, pave, now)
+    if not az or (mode ~= 0 and mode ~= 1 and mode ~= 2) then
+        acquisition_log(acq, now, 'mode=%s; %s', tostring(mode), reason or 'pod not in acquisition or track mode')
+        invalidate_acquisition_request(acq, pave)
+        acq.last_t, acq.settled, acq.settled_since, acq.ready = nil, 0, nil, false
+        return
+    end
+    if acq.last_position_t and position.t <= acq.last_position_t then
+        if position.t < acq.last_position_t or (acq.last_t and now - acq.last_t > 0.5) then
+            invalidate_acquisition_request(acq, pave)
+            acq.last_t, acq.settled, acq.settled_since, acq.ready = nil, 0, nil, false
+        end
+        return
+    end
+    acq.last_position_t = position.t
+    local dt = acq.last_t and now - acq.last_t
+    if not dt or dt > 1 or dt < 0 then
+        invalidate_acquisition_request(acq, pave)
+        acq.last_t, acq.last_az, acq.last_el = now, az, el
+        acq.settled, acq.settled_since, acq.ready, acq.vaz, acq.vel = 0, nil, false, nil, nil
+        return
+    end
+    if dt <= 0.02 then return end
+    acq.vaz = (acq.vaz or 0) * 0.6 + (((az - acq.last_az + 180) % 360) - 180) / dt * 0.4
+    acq.vel = (acq.vel or 0) * 0.6 + (el - acq.last_el) / dt * 0.4
+    acq.last_t, acq.last_az, acq.last_el = now, az, el
+    local speed = math.sqrt(acq.vaz * acq.vaz + acq.vel * acq.vel)
+    local tol = Config.PAVE_SLEW_TOL_DEG or 0.4
+    local near_tol = math.max(tol, Config.WRCS_SLEW_TOL_DEG or 3.0)
+    local az_scale = math.max(0.2, math.cos(math.rad(pod_el)))
+    local strict = math.abs(az * az_scale) <= tol and math.abs(el) <= tol and speed < 1.5
+    local near = math.abs(az * az_scale) <= near_tol and math.abs(el) <= near_tol and speed < 1.5
+    if near then
+        acq.settled_since = acq.settled_since or now
+        acq.settled = acq.settled + 1
+    else
+        acq.settled, acq.settled_since = 0, nil
+    end
+    local stable_for = acq.settled_since and now - acq.settled_since or 0
+    acq.ready = acq.settled >= 3 and (strict or stable_for >= (Config.WRCS_SLEW_STABLE_S or 1.5))
+    if not acq.ready then invalidate_acquisition_request(acq, pave) end
+    if acq.ready and mode == 1 then
+        AGLog.Info('WRCS: pod in area track on %s (error %.2f / %.2f deg)', tostring(acq.target.name), az, el)
+        S.acquisition = nil
+        return
+    elseif acq.ready and not acq.requested then
+        local token = {}
+        acq.track_token = token
+        local function guard()
+            if S.acquisition ~= acq or acq.track_token ~= token or not acq.ready or not acq.last_t then return false end
+            local age = Util.Now() - acq.last_t
+            return age >= 0 and age <= 0.5 and Wrcs.AcqText() == 'WRCS'
+                and pave.OperationMode() == mode and not pave.JobActive() and not pave.ReleaseHeld()
+        end
+        local function cancelled()
+            if S.acquisition == acq and acq.track_token == token then
+                acq.requested, acq.settled, acq.settled_since, acq.ready, acq.track_token = false, 0, nil, false, nil
+            end
+        end
+        acq.requested = true
+        local requested, blocked = pave.RequestAreaTrack(guard, cancelled, mode)
+        if requested then
+            AGLog.Info('WRCS: pod settled on %s (error %.2f / %.2f deg); requesting area track', tostring(acq.target.name), az, el)
+        else
+            acq.requested = false
+            acq.track_token = nil
+            acquisition_log(acq, now, 'blocked=%s', tostring(blocked))
+        end
+    end
+end
+
 -- Target Insert state machine.
 --   stage 60-58: freeze pressed, released at 58
 --   stage 57-3:  wait for the dials to show the target values (stops waiting at stage 3)
 --   stage 2-0:   insert pressed, released
 local function run_insert(cockpit)
+    if S.insert_prepare then
+        prepare_insert()
+        return
+    end
     local stage = S.insert_stage
     if not stage then return end
 
-    if stage == 58 then
+    if stage > 58 then
+        S.insert_stage = stage - 1
+
+    elseif stage == 58 then
         click_weapons("CURSOR_CTRL_PANEL_WSO_FREEZE_BUTTON", CMD_FREEZE, 0)
         S.insert_stage = stage - 1
 
     elseif stage > 2 and not S.dials_settled then
         -- Do the dials show the target values? (50 ft tolerance, the dials step in 100 ft)
         local settled = false
-        pcall(function()
+        local s_ns, s_ew, s_alt, dial_error
+        local read_ok, read_err = pcall(function()
             local m_ns = cockpit:GetManipulator("North/South Offset")
             local m_ew = cockpit:GetManipulator("East/West Offset")
             local m_alt = cockpit:GetManipulator("Target Alt/Range")
             if m_ns and m_ew and m_alt then
-                local s_ns = m_ns:GetState()
-                local s_ew = m_ew:GetState()
-                local s_alt = m_alt:GetState()
-                if math.abs(s_ns - (S.tgt_ns or 0)) < 50
-                   and math.abs(s_ew - (S.tgt_ew or 0)) < 50
-                   and math.abs(s_alt - (S.tgt_alt or 0)) < 50 then
+                s_ns = m_ns:GetState()
+                s_ew = m_ew:GetState()
+                s_alt = m_alt:GetState()
+                local ns, ew, alt = dial_feet(s_ns), dial_feet(s_ew), dial_feet(s_alt)
+                if not ns or not ew or not alt then
+                    dial_error = 'unrecognized or missing dial state'
+                elseif math.abs(ns - (S.tgt_ns or 0)) < 50
+                   and math.abs(ew - (S.tgt_ew or 0)) < 50
+                   and math.abs(alt - (S.tgt_alt or 0)) < 50 then
                     settled = true
                 end
+            else
+                dial_error = 'dial manipulator unavailable'
             end
         end)
+        if settled or stage == 3 then
+            local problem = dial_error
+            if not read_ok then problem = tostring(read_err) end
+            AGLog.Info('WRCS: dials %s NS=%s/%s EW=%s/%s ALT=%s/%s%s',
+                settled and 'settled' or 'not settled; inserting after wait',
+                tostring(s_ns), tostring(S.tgt_ns), tostring(s_ew), tostring(S.tgt_ew),
+                tostring(s_alt), tostring(S.tgt_alt), problem and (' read error: ' .. problem) or '')
+        end
         if settled then
             S.dials_settled = true
             S.settle_wait = 10  -- 10 extra ticks after settling
@@ -1365,6 +1767,14 @@ local function run_insert(cockpit)
         if S.settle_wait <= 0 then S.insert_stage = 2 end
 
     elseif stage == 2 then
+        local pave = package.loaded['agplus.Pave']
+        if Wrcs.AcqText(true) ~= 'WRCS' or not pave or pave.OperationMode() ~= 0
+            or pave.JobActive() or pave.ReleaseHeld() then
+            AGLog.Info('WRCS: Target Insert cancelled: pod or WRCS source changed while dialing')
+            Wrcs.CancelAcquisition('pod or WRCS source changed while dialing')
+            Dbg.Notice('WRCS: Target Insert cancelled: pod state changed', 5)
+            return
+        end
         click_weapons("CURSOR_CTRL_PANEL_WSO_TGT_INSERT_BUTTON", CMD_INSERT, 1)
         S.insert_stage = stage - 1
 
@@ -1374,6 +1784,14 @@ local function run_insert(cockpit)
         S.dials_settled = false
         S.settle_wait = nil
         S.tgt_ns, S.tgt_ew, S.tgt_alt = nil, nil, nil
+        if S.insert_target then
+            local now = Util.Now()
+            acquisition_seq = acquisition_seq + 1
+            S.acquisition = { target = S.insert_target, started = now, settled = 0,
+                position_id = string.format('%d%03d', math.floor(now * 10), acquisition_seq % 1000) }
+            AGLog.Info('WRCS: monitoring pod acquisition for %s', tostring(S.insert_target.name))
+            S.insert_target = nil
+        end
 
     else
         S.insert_stage = stage - 1
@@ -1404,13 +1822,16 @@ end
 function PaveSpikeWRCS:TickInner()
     local cockpit = Util.Cockpit()
     if not cockpit then
+        Wrcs.CancelAcquisition('cockpit unavailable')
         self.current_cockpit = nil
         self.settle = 0
         return
     end
 
+    if self.current_cockpit and self.current_cockpit ~= cockpit then Wrcs.CancelAcquisition('cockpit changed') end
     run_insert(cockpit)
     run_reset()
+    run_acquisition()
 
     if S.resend and S.resend > 0 then
         S.resend = S.resend - 1

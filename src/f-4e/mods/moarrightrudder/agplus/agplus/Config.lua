@@ -72,6 +72,9 @@ Config.ROOT_MENU_NAMES = true
 Config.MAG_DECLINATION_FALLBACK = 0.0
 -- Longest marker list shown in a Map Marks submenu (the wheel shows at most 8 items per menu).
 Config.MARKER_MENU_MAX = 7
+-- WRCS insert target acquisition switching to area track after slewing:
+Config.WRCS_SLEW_TOL_DEG = 3.0            -- degrees of tolerance to target before switching to area track
+Config.WRCS_SLEW_STABLE_S = 1.5           -- seconds the pod must remain stable for before switching to area track
 -- Pave Spike hold aim offset: where the pod aims relative to a moving vehicle, so the laser lands on the vehicle itself.
 -- RIGHT / AHEAD are in the aircraft frame (they turn with the heading). All in METERS.
 Config.PAVE_AIM_OFFSET_RIGHT = 0.8   -- meters right of the aircraft heading; negative = left
